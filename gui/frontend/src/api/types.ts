@@ -35,7 +35,8 @@ export interface CatalogClass { models: string[]; entries: Record<string, Catalo
 export interface Catalog { source: string; classes: Record<string, CatalogClass>; }
 
 export interface JobRequest {
-  input_mode?: "image_mask" | "mesh";
+  input_mode?: "image_mask" | "image" | "mesh";
+  detect_prompt?: string | null;
   image_filename: string | null; mask_filename: string | null; mesh_filename?: string | null;
   cadrille_checkpoint_preset: "RL" | "SFT"; cadrille_checkpoint: string;
   cadrille_mode: "pc" | "img"; cadrille_mode_label: "PC" | "IMG";
@@ -100,6 +101,7 @@ interface ReconstructBaseInput {
 // Reconstruct request payload (client -> POST /jobs/simple-reconstruct)
 export type ReconstructInput =
   | (ReconstructBaseInput & { input_mode?: "image_mask"; image: File; mask: File })
+  | (ReconstructBaseInput & { input_mode: "image"; image: File; detect_prompt?: string | null })
   | (ReconstructBaseInput & { input_mode: "mesh"; mesh: File });
 
 export interface JobInputs {
@@ -108,6 +110,14 @@ export interface JobInputs {
   input_mask: string | null;
   input_mesh?: string | null;
 }
+
+export interface RefinePoint { x: number; y: number; label: 1 | 0; }
+export interface SegmentSession {
+  session_id: string; mask_png_base64: string; box: number[] | null;
+  score: number; width: number; height: number; detected: boolean;
+}
+export interface RefineResult { mask_png_base64: string; score: number; width: number; height: number; }
+export interface RefineEdit { prompt?: string; points?: RefinePoint[]; box?: number[]; reset?: boolean; }
 
 export interface ScaledMetadata {
   rewrite_mode: string;

@@ -9,12 +9,15 @@ import socket
 import subprocess
 import tempfile
 import time
+import base64
+import urllib.error
+import urllib.request
 import uuid
 from pathlib import Path
 from typing import Any, Literal, Optional
 
-from fastapi import FastAPI, File, Form, HTTPException, Query, UploadFile
-from fastapi.responses import FileResponse
+from fastapi import Body, FastAPI, File, Form, HTTPException, Query, UploadFile
+from fastapi.responses import FileResponse, JSONResponse
 import numpy as np
 from pydantic import BaseModel, Field
 import re
@@ -27,7 +30,7 @@ JOBS_ROOT = WORKSPACE_ROOT / "outputs" / "gui-jobs"
 
 DEFAULT_REMOTE_HOST = "RXL"
 DEFAULT_REMOTE_WORKDIR = "/ssd1/rxl/zhankaiming/AIWS"
-DEFAULT_REMOTE_PYTHON = "/home/rxl/anaconda3/envs/sam3d-objects/bin/python"
+DEFAULT_REMOTE_PYTHON = "/ssd1/rxl/zhankaiming/envs/sam3d-objects/bin/python"
 DEFAULT_REMOTE_SAM3D_OUTPUT_ROOT = "/ssd1/rxl/zhankaiming/AIWS/outputs/sam3d-aiws52-clean-mesh-stl-20260410-193527"
 DEFAULT_REMOTE_DATASET_ROOT = "/ssd1/rxl/zhankaiming/AIWS/data/aiws5.2-usable"
 DEFAULT_REMOTE_CADRILLE_ROOT = "/ssd1/rxl/zhankaiming/AIWS/repos/cadrille"
@@ -51,6 +54,8 @@ SIMPLE_CADRILLE_CHECKPOINT_PRESETS = {
 DEFAULT_SIMPLE_EXPORT_BREP = True
 DEFAULT_SIMPLE_SELECTION_MODE: Literal["evaluate", "index"] = "evaluate"
 DEFAULT_SIMPLE_SELECTED_CANDIDATE_INDEX = 0
+
+GROUNDED_SAM_URL = os.environ.get("GROUNDED_SAM_URL", "http://127.0.0.1:18090")
 
 ALLOWED_UPLOAD_EXTS = {".png", ".jpg", ".jpeg", ".webp", ".bmp"}
 ALLOWED_MESH_UPLOAD_EXTS = {".stl", ".glb", ".obj", ".ply"}
@@ -196,6 +201,19 @@ def _probe_docker() -> dict[str, Any]:
     return out
 
 
+def _probe_grounded_sam() -> bool:
+    """Best-effort reachability check for grounded-sam-svc."""
+    try:
+        req = urllib.request.Request(
+            f"{GROUNDED_SAM_URL}/health",
+            method="GET",
+        )
+        with urllib.request.urlopen(req, timeout=2):
+            return True
+    except Exception:
+        return False
+
+
 @app.get("/health")
 def health() -> dict[str, Any]:
     return {
@@ -224,6 +242,8 @@ def health() -> dict[str, Any]:
             "cadrille_n_samples": DEFAULT_SIMPLE_CADRILLE_N_SAMPLES,
             "cadrille_batch_size": DEFAULT_SIMPLE_CADRILLE_BATCH_SIZE,
         },
+        "grounded_sam_url": GROUNDED_SAM_URL,
+        "grounded_sam_reachable": _probe_grounded_sam(),
         "runtime": _probe_docker(),
         "gpus": _probe_gpus(),
         "catalog_path": DEFAULT_CATALOG_PATH,
@@ -369,7 +389,8 @@ async def create_simple_reconstruct(
     image: Optional[UploadFile] = File(None),
     mask: Optional[UploadFile] = File(None),
     mesh: Optional[UploadFile] = File(None),
-    input_mode: Literal["image_mask", "mesh"] = Form("image_mask"),
+    input_mode: Literal["image_mask", "image", "mesh"] = Form("image_mask"),
+    detect_prompt: Optional[str] = Form(None),
     cadrille_checkpoint_preset: Literal["SFT", "RL"] = Form(DEFAULT_SIMPLE_CADRILLE_CHECKPOINT_PRESET),
     cadrille_mode: Literal["PC", "IMG"] = Form(DEFAULT_SIMPLE_CADRILLE_MODE.upper()),
     workpiece_class: Optional[str] = Form(None),
@@ -390,6 +411,13 @@ async def create_simple_reconstruct(
         mesh_ext = Path(mesh_name).suffix.lower()
         if mesh_ext not in ALLOWED_MESH_UPLOAD_EXTS:
             raise HTTPException(status_code=400, detail=f"Unsupported mesh type: {mesh_ext}")
+    elif input_mode == "image":
+        if image is None:
+            raise HTTPException(status_code=400, detail="Image upload is required for RGB-only auto-segment mode")
+        image_name = sanitize_upload_name(image.filename or "input.png")
+        image_ext = Path(image_name).suffix.lower()
+        if image_ext not in ALLOWED_UPLOAD_EXTS:
+            raise HTTPException(status_code=400, detail=f"Unsupported image type: {image_ext}")
     else:
         if image is None or mask is None:
             raise HTTPException(status_code=400, detail="Image and mask uploads are required for image/mask input mode")
@@ -425,6 +453,69 @@ async def create_simple_reconstruct(
         local_mesh_path = local_input_root / f"mesh{mesh_ext}"
         local_mesh_path.write_bytes(await mesh.read())
         remote_mesh_path = f"{remote_input_root}/mesh{mesh_ext}"
+    elif input_mode == "image":
+        local_image_path = local_input_root / f"input{image_ext}"
+        local_image_path.write_bytes(await image.read())
+        remote_image_path = f"{remote_input_root}/input{image_ext}"
+        # Auto-segment: call grounded-sam-svc to obtain a mask PNG.
+        _img_bytes = local_image_path.read_bytes()
+        _boundary = b"AIWS_GSAM_BOUNDARY"
+        _parts: list[bytes] = []
+        _parts.append(
+            b"--" + _boundary + b"\r\n"
+            b'Content-Disposition: form-data; name="image"; filename="input.png"\r\n'
+            b"Content-Type: image/png\r\n\r\n"
+            + _img_bytes + b"\r\n"
+        )
+        if detect_prompt:
+            _parts.append(
+                b"--" + _boundary + b"\r\n"
+                b'Content-Disposition: form-data; name="prompt"\r\n\r\n'
+                + detect_prompt.encode() + b"\r\n"
+            )
+        _parts.append(b"--" + _boundary + b"--\r\n")
+        _seg_body = b"".join(_parts)
+        _seg_req = urllib.request.Request(
+            f"{GROUNDED_SAM_URL}/segment",
+            data=_seg_body,
+            headers={"Content-Type": f"multipart/form-data; boundary={_boundary.decode()}"},
+            method="POST",
+        )
+        try:
+            with urllib.request.urlopen(_seg_req, timeout=60) as _resp:
+                _seg_data = json.loads(_resp.read())
+        except urllib.error.HTTPError as _exc:
+            if _exc.code == 422:
+                raise HTTPException(
+                    status_code=400,
+                    detail=(
+                        "No object detected by auto-segmentation. "
+                        "Try a different detection prompt, or upload a mask manually."
+                    ),
+                ) from _exc
+            raise HTTPException(
+                status_code=502,
+                detail=f"grounded-sam-svc error: HTTP {_exc.code}",
+            ) from _exc
+        except Exception as _exc:
+            raise HTTPException(
+                status_code=502,
+                detail=f"grounded-sam-svc unreachable: {_exc}",
+            ) from _exc
+        _mask_b64 = _seg_data.get("mask_png_base64")
+        if not _mask_b64:
+            raise HTTPException(
+                status_code=502,
+                detail="grounded-sam-svc returned no mask_png_base64 field",
+            )
+        _mask_bytes = base64.b64decode(_mask_b64)
+        local_mask_path = local_input_root / "mask.png"
+        local_mask_path.write_bytes(_mask_bytes)
+        mask_name = "mask.png"
+        mask_ext = ".png"
+        remote_mask_path = f"{remote_input_root}/mask.png"
+        # Proceed as image_mask from here.
+        input_mode = "image_mask"
     else:
         local_image_path = local_input_root / f"input{image_ext}"
         local_mask_path = local_input_root / f"mask{mask_ext}"
@@ -529,6 +620,7 @@ async def create_simple_reconstruct(
             "input_mode": input_mode,
             "image_filename": image_name,
             "mask_filename": mask_name,
+            "detect_prompt": detect_prompt,
             "mesh_filename": mesh_name,
             "cadrille_checkpoint_preset": cadrille_checkpoint_preset,
             "cadrille_checkpoint": selected_checkpoint,
@@ -542,6 +634,62 @@ async def create_simple_reconstruct(
     }
     save_job(job)
     return JobSummary(**job)
+
+
+# ---------------------------------------------------------------------------
+# Grounded-SAM session proxy endpoints
+# Thin pass-through so the browser only talks to the GUI origin.
+# ---------------------------------------------------------------------------
+
+@app.post("/segment/session")
+async def segment_session(image: UploadFile = File(...), prompt: Optional[str] = Form(None)):
+    data = await image.read()
+    boundary = b"AIWS_GSAM_REFINE_BOUNDARY"
+    parts = [b"--" + boundary,
+             b'Content-Disposition: form-data; name="image"; filename="upload.png"',
+             b"Content-Type: application/octet-stream", b"", data]
+    if prompt:
+        parts += [b"--" + boundary,
+                  b'Content-Disposition: form-data; name="prompt"', b"",
+                  prompt.encode()]
+    parts += [b"--" + boundary + b"--", b""]
+    payload = b"\r\n".join(parts)
+    req = urllib.request.Request(
+        f"{GROUNDED_SAM_URL}/segment/session", data=payload,
+        headers={"Content-Type": f"multipart/form-data; boundary={boundary.decode()}"})
+    try:
+        with urllib.request.urlopen(req, timeout=120) as resp:
+            return JSONResponse(status_code=resp.status, content=json.loads(resp.read()))
+    except urllib.error.HTTPError as exc:
+        raise HTTPException(status_code=exc.code, detail=exc.read().decode("utf-8", "replace"))
+    except urllib.error.URLError as exc:
+        raise HTTPException(status_code=503, detail=f"grounded-sam-svc unreachable: {exc}")
+
+
+@app.post("/segment/refine")
+async def segment_refine(body: dict = Body(...)):
+    req = urllib.request.Request(
+        f"{GROUNDED_SAM_URL}/segment/refine", data=json.dumps(body).encode(),
+        headers={"Content-Type": "application/json"})
+    try:
+        with urllib.request.urlopen(req, timeout=120) as resp:
+            return JSONResponse(status_code=resp.status, content=json.loads(resp.read()))
+    except urllib.error.HTTPError as exc:
+        # Propagate 409 so the frontend can re-create the session.
+        raise HTTPException(status_code=exc.code, detail=exc.read().decode("utf-8", "replace"))
+    except urllib.error.URLError as exc:
+        raise HTTPException(status_code=503, detail=f"grounded-sam-svc unreachable: {exc}")
+
+
+@app.delete("/segment/session/{session_id}", status_code=204)
+async def segment_release(session_id: str):
+    req = urllib.request.Request(
+        f"{GROUNDED_SAM_URL}/segment/session/{session_id}", method="DELETE")
+    try:
+        urllib.request.urlopen(req, timeout=30)
+    except Exception:  # noqa: BLE001
+        pass  # best-effort release; TTL will sweep otherwise
+    return None
 
 
 @app.get("/jobs/{job_id}/logs")

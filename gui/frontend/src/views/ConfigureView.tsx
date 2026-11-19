@@ -2,7 +2,7 @@
    Configure view — pixel-accurate port of AIWS Design Reference
    configure.jsx. Wired to real backend via useQuery + onStart.
    ============================================================ */
-import { useState, useRef, useEffect, useCallback, useMemo, Fragment } from "react";
+import { useState, useRef, useEffect, useCallback, useMemo } from "react";
 import type { CSSProperties } from "react";
 import { useTranslation } from "react-i18next";
 import { useQuery } from "@tanstack/react-query";
@@ -10,6 +10,7 @@ import type { Catalog, Health } from "@/api/types";
 import type { ReconstructInput } from "@/api/types";
 import { api } from "@/api/client";
 import { Icon } from "@/components/Icon";
+import { SegmentRefineCanvas } from "@/components/SegmentRefineCanvas";
 // Bundled demo pair — real pipeline inputs from a top-IoU reconstruction
 // (cover_plate NEW-G140-52). Lets users try the pipeline without their own data.
 import samplePhotoUrl from "@/assets/samples/sample_part.png";
@@ -289,7 +290,9 @@ export function ConfigureView({ onStart }: ConfigureViewProps) {
     return `${p(d.getHours())}:${p(d.getMinutes())}:${p(d.getSeconds())}`;
   };
 
-  const [inputMode, setInputMode] = useState<"image_mask" | "mesh">("image_mask");
+  const [inputMode, setInputMode] = useState<"image_mask" | "image" | "mesh">("image_mask");
+  const [detectPrompt, setDetectPrompt] = useState<string>("");
+  const [refinedMask, setRefinedMask] = useState<File | null>(null);
   const [photo, setPhoto] = useState<ImageSlot | null>(null);
   const [mask, setMask] = useState<ImageSlot | null>(null);
   const [mesh, setMesh] = useState<MeshSlot | null>(null);
@@ -352,11 +355,15 @@ export function ConfigureView({ onStart }: ConfigureViewProps) {
     mask.w > 0 &&
     !(photo.w === mask.w && photo.h === mask.h);
 
-  const imageReady = photo !== null && mask !== null && !dimMismatch;
+  const imageReady =
+    inputMode === "image"
+      ? photo !== null && refinedMask !== null
+      : photo !== null && mask !== null && !dimMismatch;
   const meshReady = mesh !== null;
   const ready =
     (inputMode === "mesh" ? meshReady : imageReady) &&
     (!psOn || (wclass !== "" && model !== ""));
+
 
   const pickPhoto = async (f: File) => setPhoto(await readImageFile(f));
   const pickMask = async (f: File) => setMask(await readImageFile(f));
@@ -389,6 +396,12 @@ export function ConfigureView({ onStart }: ConfigureViewProps) {
     }
   };
 
+  // Reset the refined mask whenever the image or mode changes so a stale mask
+  // from a previous upload never leaks into a new reconstruction.
+  useEffect(() => {
+    setRefinedMask(null);
+  }, [photo, inputMode]);
+
   const clearPhoto = () => {
     revokeSlot(photo);
     setPhoto(null);
@@ -418,6 +431,16 @@ export function ConfigureView({ onStart }: ConfigureViewProps) {
       onStart({ input_mode: "mesh", mesh: mesh.file, ...base });
       return;
     }
+    if (inputMode === "image") {
+      if (!photo || !refinedMask) return;
+      onStart({
+        input_mode: "image_mask",
+        image: photo.file,
+        mask: refinedMask,
+        ...base,
+      });
+      return;
+    }
     if (!photo || !mask) return;
     onStart({
       input_mode: "image_mask",
@@ -429,29 +452,6 @@ export function ConfigureView({ onStart }: ConfigureViewProps) {
 
   return (
     <div className="canvas">
-      {/* step strip — anchors the page (replaces the orphaned floating subtitle) */}
-      <div className="cfg-steps reveal">
-        {([
-          { n: "01", icon: "image" as const, title: t("cfg.step1"), sub: t("cfg.step1sub") },
-          { n: "02", icon: "sliders" as const, title: t("cfg.step2"), sub: t("cfg.step2sub") },
-          { n: "03", icon: "play" as const, title: t("cfg.step3"), sub: t("cfg.step3sub") },
-        ]).map((s, i, arr) => (
-          <Fragment key={s.n}>
-            <div className="cfg-step">
-              <span className="sn">{s.n}</span>
-              <span className="si"><Icon n={s.icon} size={16} /></span>
-              <span className="st">
-                <b>{s.title}</b>
-                <span>{s.sub}</span>
-              </span>
-            </div>
-            {i < arr.length - 1 ? (
-              <span className="cfg-step-sep"><Icon n="chevR" size={15} /></span>
-            ) : null}
-          </Fragment>
-        ))}
-      </div>
-
       <div className="cfg-grid">
         {/* ---- left: inputs ---- */}
         <div
@@ -491,6 +491,12 @@ export function ConfigureView({ onStart }: ConfigureViewProps) {
                   desc={t("upl.imageMaskDesc")}
                   on={inputMode === "image_mask"}
                   onClick={() => setInputMode("image_mask")}
+                />
+                <Opt
+                  title={t("upl.rgbOnly")}
+                  desc={t("upl.rgbOnlyDesc")}
+                  on={inputMode === "image"}
+                  onClick={() => setInputMode("image")}
                 />
                 <Opt
                   title={t("upl.meshInput")}
@@ -544,6 +550,45 @@ export function ConfigureView({ onStart }: ConfigureViewProps) {
                   <div className="validate bad mt-16">
                     <Icon n="alert" size={16} />
                     {t("upl.dimMismatch")}
+                  </div>
+                ) : null}
+              </>
+            ) : inputMode === "image" ? (
+              <>
+                <div className="field" style={{ marginBottom: 8 }}>
+                  <label>
+                    <Icon n="image" size={14} />
+                    {t("upl.photo")}
+                  </label>
+                </div>
+                <DropZone
+                  slot="photo"
+                  value={photo}
+                  onPick={(f) => { void pickPhoto(f); }}
+                  onClear={clearPhoto}
+                />
+                <div className="field" style={{ marginTop: 16 }}>
+                  <label>{t("upl.detectPrompt")}</label>
+                  <input
+                    type="text"
+                    className="sel"
+                    placeholder={t("upl.detectPromptPlaceholder")}
+                    value={detectPrompt}
+                    onChange={(e) => setDetectPrompt(e.target.value)}
+                  />
+                  <p className="hint" style={{ margin: "6px 0 0" }}>
+                    {t("upl.detectPromptHint")}
+                  </p>
+                </div>
+                {photo ? (
+                  <div className="field" style={{ marginTop: 16 }}>
+                    <label>{t("refine.title")}</label>
+                    <small className="seg-hint">{t("refine.hint")}</small>
+                    <SegmentRefineCanvas
+                      image={photo.file}
+                      defaultPrompt={detectPrompt}
+                      onMaskChange={setRefinedMask}
+                    />
                   </div>
                 ) : null}
               </>
@@ -797,15 +842,18 @@ export function ConfigureView({ onStart }: ConfigureViewProps) {
       {/* ---- action bar ---- */}
       <div
         className="row reveal-3"
-        style={{ marginTop: 24, justifyContent: "flex-end" }}
+        style={{ marginTop: 24, justifyContent: "flex-end", gap: 12, alignItems: "center" }}
       >
+        {inputMode === "image" && photo && !refinedMask ? (
+          <span className="hint">{t("refine.needMask")}</span>
+        ) : null}
         <button
           className="btn btn-primary lg"
           disabled={!ready}
           onClick={onStartClick}
         >
           <Icon n="play" size={16} />
-          {t("act.start")}
+          {inputMode === "image" ? t("refine.useMask") : t("act.start")}
         </button>
       </div>
     </div>

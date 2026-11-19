@@ -51,6 +51,11 @@
   "upl.meshFormats": "STL · GLB · OBJ · PLY",
   "upl.dimMatch": "照片与掩膜尺寸一致",
   "upl.dimMismatch": "尺寸不匹配。SAM3D 要求尺寸完全一致",
+  "upl.rgbOnly": "纯 RGB (自动分割)",
+  "upl.rgbOnlyDesc": "经 Grounded-SAM 自动检测",
+  "upl.detectPrompt": "检测提示词 (可选)",
+  "upl.detectPromptPlaceholder": "例如: 工件, 金属零件",
+  "upl.detectPromptHint": "留空则自动检测最大物体。",
   "upl.usePair": "使用示例图对",
   "upl.remove": "移除",
   "set.cadrille": "Cadrille 设置",
@@ -280,5 +285,9 @@
   "x.sampleHint": "尚未上传。将使用示例图像。",
   "x.confReasons": "原因",
   "x.seconds": "{v}秒",
-  "common.backendDown": "后端不可用"
+  "common.backendDown": "后端不可用",
+  "refine.title": "优化掩膜",
+  "refine.useMask": "使用此掩膜并重建",
+  "refine.hint": "用新的提示词重新检测，点击添加点（Alt 点击表示排除），或拖拽框选。",
+  "refine.needMask": "请先调整掩膜，然后重建"
 }
